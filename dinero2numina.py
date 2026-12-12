@@ -9,6 +9,7 @@
   python3 dinero2numina.py attach               # knytter filer til tomme bilag via attach_links.json
   python3 dinero2numina.py export               # regnskabsår, kontoplan, posteringer, saldobalance, kontakter og
                                                 # fakturaer for ALLE år -> export/*.json (input til build_migration.py)
+  python3 dinero2numina.py salgspdf             # Dineros PDF'er af fakturaer og kreditnotaer -> files/salg/
 
 Credentials læses fra .env i samme mappe (se .env.example) eller miljøvariabler.
 Alt er genoptageligt: state.json husker, hvad der er hentet/uploadet.
@@ -70,9 +71,10 @@ def dinero_token():
     return _tok["t"]
 
 
-def dinero_get(path, raw=False):
+def dinero_get(path, raw=False, accept=None):
     for attempt in range(4):
-        req = urllib.request.Request("https://api.dinero.dk" + path, headers={"Authorization": f"Bearer {dinero_token()}"})
+        h = {"Authorization": f"Bearer {dinero_token()}", **({"Accept": accept} if accept else {})}
+        req = urllib.request.Request("https://api.dinero.dk" + path, headers=h)
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 return r.read() if raw else json.load(r)
@@ -242,6 +244,30 @@ def export():
     print("export færdig")
 
 
+def sales_pdfs():
+    """Dineros egne PDF'er af fakturaer og kreditnotaer (ligger ikke i filarkivet) -> files/salg/. Kræver export/."""
+    load_env()
+    d = os.path.join(FILES_DIR, "salg")
+    os.makedirs(d, exist_ok=True)
+    ok = skip = fail = 0
+    for kind, src, path in (("Faktura", "invoices.json", "invoices/{}"), ("Kreditnota", "creditnotes.json", "sales/creditnotes/{}/pdf")):
+        for doc in json.load(open(os.path.join(HERE, "export", src))):
+            if doc.get("Number") is None or doc.get("Status") == "Draft":
+                continue  # kladde (Dinero giver kladder nummeret 2^63-1)
+            dest = os.path.join(d, f"{kind}-{doc['Number']}.pdf")
+            if os.path.exists(dest) and os.path.getsize(dest):
+                skip += 1; continue
+            try:
+                data = dinero_get(f"/v1/{org()}/" + path.format(doc["Guid"]), raw=True, accept="application/octet-stream")
+                if not data.startswith(b"%PDF"):
+                    raise ValueError(f"ikke en PDF: {data[:60]!r}")
+                open(dest, "wb").write(data); ok += 1
+                print(f"{kind} {doc['Number']} ({len(data)} B)")
+            except (urllib.error.HTTPError, ValueError) as e:
+                print(f"FEJL {kind} {doc['Number']}: {e}"); fail += 1
+    print(f"Færdig: {ok} hentet, {skip} fandtes, {fail} fejlede")
+
+
 # ---------- Numina ----------
 def post_file(url, path, ct):
     data = open(path, "rb").read()
@@ -311,4 +337,4 @@ if __name__ == "__main__":
         list_files(sys.argv[2] if len(sys.argv) > 2 else None)
     else:
         {"orgs": orgs, "download": download, "vouchers": vouchers, "upload": upload, "attach": attach,
-         "export": export}.get(cmd, lambda: sys.exit(__doc__))()
+         "export": export, "salgspdf": sales_pdfs}.get(cmd, lambda: sys.exit(__doc__))()
