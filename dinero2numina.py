@@ -7,11 +7,14 @@
   python3 dinero2numina.py vouchers             # henter købsbilag-info for linkede filer -> vouchers.json
   python3 dinero2numina.py upload               # sender filer til Numina via upload_links.json (løse dokumenter)
   python3 dinero2numina.py attach               # knytter filer til tomme bilag via attach_links.json
+  python3 dinero2numina.py export               # regnskabsår, kontoplan, posteringer, saldobalance, kontakter og
+                                                # fakturaer for ALLE år -> export/*.json (input til build_migration.py)
+  python3 dinero2numina.py salgspdf             # Dineros PDF'er af fakturaer og kreditnotaer -> files/salg/
 
 Credentials læses fra .env i samme mappe (se .env.example) eller miljøvariabler.
 Alt er genoptageligt: state.json husker, hvad der er hentet/uploadet.
 """
-import base64, json, os, re, sys, time, urllib.request, urllib.parse, urllib.error
+import base64, datetime, json, os, re, sys, time, urllib.request, urllib.parse, urllib.error
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILES_DIR = os.path.join(HERE, "files")
@@ -68,15 +71,20 @@ def dinero_token():
     return _tok["t"]
 
 
-def dinero_get(path, raw=False):
+def dinero_get(path, raw=False, accept=None):
     for attempt in range(4):
-        req = urllib.request.Request("https://api.dinero.dk" + path, headers={"Authorization": f"Bearer {dinero_token()}"})
+        h = {"Authorization": f"Bearer {dinero_token()}", **({"Accept": accept} if accept else {})}
+        req = urllib.request.Request("https://api.dinero.dk" + path, headers=h)
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 return r.read() if raw else json.load(r)
         except urllib.error.HTTPError as e:
             if e.code == 429 and attempt < 3:
                 print("429 – venter 30 s"); time.sleep(30); continue
+            raise
+        except urllib.error.URLError as e:  # fx 502 fra en proxy undervejs
+            if attempt < 3:
+                print(f"netværksfejl ({e.reason}) – prøver igen om 10 s"); time.sleep(10); continue
             raise
         finally:
             time.sleep(1.1)  # Dinero: 60 kald/min
@@ -123,7 +131,8 @@ def download():
     ok = skipped = failed = 0
     for i, f in enumerate(files, 1):
         dest = os.path.join(FILES_DIR, local_name(f))
-        if os.path.exists(dest) and os.path.getsize(dest) == f["size"]:
+        have = os.path.getsize(dest) if os.path.exists(dest) else -1
+        if have == f["size"] or (have > 0 and not f["size"]):  # Dinero angiver nogle filer med size 0
             skipped += 1
             continue
         try:
@@ -162,6 +171,101 @@ def vouchers():
             json.dump(out, open(p, "w"), indent=1, ensure_ascii=False)
     json.dump(out, open(p, "w"), indent=1, ensure_ascii=False)
     print(f"{len(out)} bilag i vouchers.json")
+
+
+def as_list(res):
+    """Dinero svarer enten med en liste eller med {Collection, Pagination}."""
+    return res.get("Collection", []) if isinstance(res, dict) else res
+
+
+def dinero_pages(path, params):
+    out, page = [], 0
+    while True:
+        batch = as_list(dinero_get(path + "?" + urllib.parse.urlencode({**params, "page": page, "pageSize": 1000})))
+        out += batch
+        if len(batch) < 1000:
+            return out
+        page += 1
+
+
+def dinero_pages_fields(path, params, fields):
+    try:
+        return dinero_pages(path, {**params, "fields": fields})
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        print(f"{path}: fields afvist ({e.read()[:120]!r}) – henter standardfelter")
+        return dinero_pages(path, params)
+
+
+def months(start, end):
+    """[(første, sidste dag)] for hver måned mellem to ISO-datoer, begge medregnet."""
+    y, m = int(start[:4]), int(start[5:7])
+    out = []
+    while f"{y:04d}-{m:02d}" <= end[:7]:
+        ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+        last = (datetime.date(ny, nm, 1) - datetime.timedelta(days=1)).isoformat()
+        out.append((max(start[:10], f"{y:04d}-{m:02d}-01"), min(end[:10], last)))
+        y, m = ny, nm
+    return out
+
+
+def export():
+    """Alt hvad build_migration.py skal bruge -> export/. Genoptageligt: filer der findes, hentes ikke igen."""
+    load_env()
+    d = os.path.join(HERE, "export")
+    os.makedirs(d, exist_ok=True)
+
+    def fetch(name, fn):
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            return json.load(open(p))
+        data = fn()
+        json.dump(data, open(p, "w"), indent=1, ensure_ascii=False)
+        print(f"{name}: {len(data)}")
+        return data
+
+    o = org()
+    years = fetch("years.json", lambda: dinero_get(f"/v1/{o}/accountingyears"))
+    fetch("accounts.json", lambda: as_list(dinero_get(f"/v1/{o}/accounts/entry")) + as_list(dinero_get(f"/v1/{o}/accounts/deposit")))
+    fetch("contacts.json", lambda: dinero_pages_fields(f"/v1/{o}/contacts", {}, "ContactGuid,Name,IsPerson,Street,ZipCode,City,"
+          "CountryKey,Phone,Email,AttPerson,VatNumber,EanNumber,PaymentConditionType,PaymentConditionNumberOfDays,"
+          "PreferredInvoiceLanguageKey,PreferredInvoiceCurrencyKey"))
+    doc = "Number,Guid,ContactName,ContactGuid,Date,PaymentDate,Description,Currency,Status,TotalExclVat,TotalInclVat"
+    fetch("invoices.json", lambda: dinero_pages_fields(f"/v1/{o}/invoices", {}, doc))
+    fetch("creditnotes.json", lambda: dinero_pages_fields(f"/v1/{o}/sales/creditnotes", {}, doc))
+    for y in years:
+        name, start, end = (y.get(k) or y.get(k[0].lower() + k[1:]) for k in ("Name", "FromDate", "ToDate"))
+        fetch(f"saldo_{name}.json", lambda: dinero_get(f"/v1/{o}/{urllib.parse.quote(name)}/reports/saldo?"
+                                                     "showZeroAccounts=false&includeSummaryAccounts=false"))
+        # én måned ad gangen: lange perioder er langsomme hos Dinero
+        fetch(f"entries_{name}.json", lambda: [e for a, b in months(start, end) for e in
+                                              as_list(dinero_get(f"/v1/{o}/entries?fromDate={a}&toDate={b}&includePrimo=false"))])
+    print("export færdig")
+
+
+def sales_pdfs():
+    """Dineros egne PDF'er af fakturaer og kreditnotaer (ligger ikke i filarkivet) -> files/salg/. Kræver export/."""
+    load_env()
+    d = os.path.join(FILES_DIR, "salg")
+    os.makedirs(d, exist_ok=True)
+    ok = skip = fail = 0
+    for kind, src, path in (("Faktura", "invoices.json", "invoices/{}"), ("Kreditnota", "creditnotes.json", "sales/creditnotes/{}/pdf")):
+        for doc in json.load(open(os.path.join(HERE, "export", src))):
+            if doc.get("Number") is None or doc.get("Status") == "Draft":
+                continue  # kladde (Dinero giver kladder nummeret 2^63-1)
+            dest = os.path.join(d, f"{kind}-{doc['Number']}.pdf")
+            if os.path.exists(dest) and os.path.getsize(dest):
+                skip += 1; continue
+            try:
+                data = dinero_get(f"/v1/{org()}/" + path.format(doc["Guid"]), raw=True, accept="application/octet-stream")
+                if not data.startswith(b"%PDF"):
+                    raise ValueError(f"ikke en PDF: {data[:60]!r}")
+                open(dest, "wb").write(data); ok += 1
+                print(f"{kind} {doc['Number']} ({len(data)} B)")
+            except (urllib.error.HTTPError, ValueError) as e:
+                print(f"FEJL {kind} {doc['Number']}: {e}"); fail += 1
+    print(f"Færdig: {ok} hentet, {skip} fandtes, {fail} fejlede")
 
 
 # ---------- Numina ----------
@@ -232,4 +336,5 @@ if __name__ == "__main__":
     if cmd == "list":
         list_files(sys.argv[2] if len(sys.argv) > 2 else None)
     else:
-        {"orgs": orgs, "download": download, "vouchers": vouchers, "upload": upload, "attach": attach}.get(cmd, lambda: sys.exit(__doc__))()
+        {"orgs": orgs, "download": download, "vouchers": vouchers, "upload": upload, "attach": attach,
+         "export": export, "salgspdf": sales_pdfs}.get(cmd, lambda: sys.exit(__doc__))()

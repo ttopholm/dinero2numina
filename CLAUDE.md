@@ -13,7 +13,7 @@ Sprog: svar brugeren på dansk. Vær kort mellem trinnene; en linje pr. trin om 
    **Læs aldrig .env og bed aldrig om nøglerne i chatten** – brugeren laver den selv (se `.env.example`;
    Dinero → Indstillinger → Integrationer → API-nøgler → Personlig integration). Mangler `DINERO_ORG`:
    kør `python3 dinero2numina.py orgs` og lad brugeren vælge.
-4. Netværk: shell'en skal kunne nå `api.dinero.dk`, `authz.dinero.dk`, `api.numina.app`. Får du 403 fra alle
+4. Netværk: shell'en skal kunne nå `api.dinero.dk`, `authz.dinero.dk`, `api.numina.app` (og `core.numina.app` til migreringsfilen). Får du 403 fra alle
    tre, er der en domæne-allowlist – bed brugeren godkende domænerne; prøv ikke omveje.
 5. Spørg brugeren om **periode** (typisk indeværende regnskabsår) og **Numina-firma**
    (`mcp__Numina__get_company_info`). Bekræft begge med én sætning før du går i gang.
@@ -21,6 +21,23 @@ Sprog: svar brugeren på dansk. Vær kort mellem trinnene; en linje pr. trin om 
 Al kørsel er genoptagelig. Går noget i stå (timeout, 429, udløbne links): kør samme kommando igen.
 Shell-kald kan have en maks-tid (~3 min); kør lange trin i forgrunden med `timeout 170 …` og gentag.
 Baggrundsprocesser (`nohup … &`) dør typisk – brug dem ikke.
+
+## Trin 0 – Historikken (kun hvis bogføringen ikke allerede er migreret)
+Tjek med `mcp__Numina__get_migration`. Er en migrering allerede `imported`, så spring til trin 1.
+1. `mcp__Numina__get_migration_guide(system="Dinero")` → notér `numina_books_from`. Læs guiden; den er facit for formatet.
+2. `timeout 170 python3 dinero2numina.py export` – gentag til `export færdig`.
+   Hent også bilagsfilerne (trin 1: `list` uden årstal og `download`), før brugeren opsiger Dinero.
+3. `python3 build_migration.py <numina_books_from>`. Stopper den med `account_map.draft.csv`: udfyld
+   `target_account_number` ud fra `mcp__Numina__list_accounts` (rolle-konti på Numina-kontoen med samme rolle:
+   debitorer, kreditorer, overført resultat, momsafregning = `vat_payable`). Vis brugeren mappingen som en kort tabel,
+   og få et ok, før du gemmer den som `account_map.csv`. Kør igen. `build_report.txt` skal vise
+   `Afvigelser mod Dineros saldobalance: 0`; ellers mangler en fremførsel i `OPENING_TRANSFER` eller en konto i mappingen.
+4. `mcp__Numina__start_migration` → `mcp__Numina__create_migration_upload_link` → PUT `migration.zip` med den
+   returnerede curl → `mcp__Numina__validate_migration`. Ret fejl i scriptet/mappingen, byg og upload igen (nyt link hver gang).
+5. Gennemgå `get_migration_preview`: `reconciliation` (skal være tom), `open_items` (passer de med debitor/kreditor
+   i saldobalancen?), `issues`. Tjek også, om Numina allerede har en primo-postering på `numina_books_from`
+   (`search_ledger_entries` på datoen) – den bliver talt dobbelt og skal tilbageføres.
+6. Giv brugeren `review_url` og sig, hvad de skal kigge på. **Brugeren godkender selv** – importen er endelig.
 
 ## Trin 1 – Dinero (kun shell, ingen MCP)
 ```
@@ -93,7 +110,9 @@ det er derfor prep_attach fletter.
 
 ## Må ikke
 - Aldrig bogføre, oprette kladder, ændre posteringer eller slette noget i Numina eller Dinero. Dette forløb
-  uploader kun filer og knytter dem til tomme bilag. Oprydning i indbakken overlades til brugeren.
+  uploader kun filer, en migreringsfil til validering og knytter filer til tomme bilag. Oprydning i indbakken
+  overlades til brugeren.
+- Aldrig godkende migreringen eller acceptere adjustments – det gør brugeren selv i Numina.
 - Aldrig knytte et dokument med confidence < 0.8 uden brugerens ok.
 - Aldrig committe `.env`, `files/`, `state.json`, `tokens.txt` eller andre lokale data (se `.gitignore`).
 - Aldrig gætte Dinero-nøgler, org-id eller Numina-firma.
