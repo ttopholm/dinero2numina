@@ -9,10 +9,24 @@ ingen OCR-matchning. Salgsbilag får Dineros egen PDF fra files/salg/ (dinero2nu
 attach_todo.txt har én linje pr. bilag: "<attachment_id> | <filnavn> | <content_type>" til
 mcp__Numina__create_attachment_file_upload_link. Upload derefter med upload_tokens.py.
 """
-import collections, glob, json, os, sys
+import collections, glob, json, os, sys, unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CT = {"pdf": "application/pdf", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg"}
+
+
+def clean(name, ext):
+    """Kort, pænt filnavn: Dinero har tit gemt UTF-8 som latin-1 ("NÃ¸rreport"), og navnet skal gentages præcist."""
+    try:
+        name = name.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        pass
+    stem = name[: -len(ext) - 1] if name.lower().endswith("." + ext) else name
+    # kun ASCII: Numina koder ikke-ASCII i upload-tokenet anderledes, så et genskabt token ikke passer
+    for a, b in (("æ", "ae"), ("ø", "oe"), ("å", "aa"), ("Æ", "Ae"), ("Ø", "Oe"), ("Å", "Aa")):
+        stem = stem.replace(a, b)
+    stem = unicodedata.normalize("NFKD", stem).encode("ascii", "ignore").decode()
+    return " ".join(stem.split())[:60].strip() + "." + ext
 
 
 def plan(base, missing):
@@ -53,7 +67,7 @@ def plan(base, missing):
         ext = name.rsplit(".", 1)[-1].lower()
         if ext in CT and os.path.exists(os.path.join(base, src)):
             items.append({"attach_to": m["attachment_id"], "attachment_number": m["attachment_number"],
-                          "year": m["booked_accounting_year"], "src": src, "file_name": name[:200], "content_type": CT[ext]})
+                          "year": m["booked_accounting_year"], "src": src, "file_name": clean(name, ext), "content_type": CT[ext]})
     json.dump(items, open(os.path.join(base, "attach_items.json"), "w"), ensure_ascii=False, indent=1)
     with open(os.path.join(base, "attach_todo.txt"), "w") as f:
         f.writelines(f"{i['attach_to']} | {i['file_name']} | {i['content_type']}\n" for i in items)
