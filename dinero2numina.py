@@ -80,6 +80,10 @@ def dinero_get(path, raw=False):
             if e.code == 429 and attempt < 3:
                 print("429 – venter 30 s"); time.sleep(30); continue
             raise
+        except urllib.error.URLError as e:  # fx 502 fra en proxy undervejs
+            if attempt < 3:
+                print(f"netværksfejl ({e.reason}) – prøver igen om 10 s"); time.sleep(10); continue
+            raise
         finally:
             time.sleep(1.1)  # Dinero: 60 kald/min
 
@@ -125,7 +129,8 @@ def download():
     ok = skipped = failed = 0
     for i, f in enumerate(files, 1):
         dest = os.path.join(FILES_DIR, local_name(f))
-        if os.path.exists(dest) and os.path.getsize(dest) == f["size"]:
+        have = os.path.getsize(dest) if os.path.exists(dest) else -1
+        if have == f["size"] or (have > 0 and not f["size"]):  # Dinero angiver nogle filer med size 0
             skipped += 1
             continue
         try:
