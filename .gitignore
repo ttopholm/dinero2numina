@@ -25,3 +25,8 @@ migration.zip
 account_map.csv
 account_map.draft.csv
 build_report.txt
+token_template.txt
+tokens_*.txt
+tokens_*.txt.done.json
+attach_todo.txt
+numina_missing.json
