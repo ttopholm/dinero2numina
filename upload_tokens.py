@@ -4,13 +4,13 @@
   python3 upload_tokens.py tokens_3.txt
 
 Hver linje: "<attachment_id> <token>" (token = delen efter /mcp/uploads/ i upload_url, eller hele URL'en),
-eller kort "<attachment_id> <expiresAt> <signatur>": tokenet er base64url(kompakt JSON) + "." + signatur, så
+eller kort "<attachment_id> <expires_at> <signatur>" (expires_at som tal eller ISO-tid): tokenet er base64url(kompakt JSON) + "." + signatur, så
 resten genskabes fra én fuld token i token_template.txt og bilagets filnavn i attach_items.json.
 Filen findes i attach_items.json (plan_dinero_files.py). Links udløber efter 10 minutter, så kør straks.
 Resultatet skrives til <tokenfil>.done.json, så flere kan køre samtidig uden at overskrive hinanden.
 Numina afviser et bilag, der allerede har sin fil, så en gentagelse erstatter aldrig noget.
 """
-import base64, json, os, sys, urllib.error
+import base64, datetime, json, os, sys, urllib.error
 from dinero2numina import HERE, post_file
 
 BASE = "https://api.numina.app/mcp/uploads/"
@@ -20,7 +20,9 @@ def rebuild(template, attachment_id, file_name, expires_at, sig):
     """Samme bytes som Numina signerer: kompakt JSON i fast nøglerækkefølge, base64url uden padding."""
     p = template.split("/")[-1].split(".")[0]
     payload = json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))
-    payload.update(attachmentId=attachment_id, fileName=file_name, expiresAt=int(expires_at))
+    if "T" in str(expires_at):  # expires_at som Numina skriver den, fx 2026-12-12T20:47:18.908Z
+        expires_at = datetime.datetime.fromisoformat(expires_at.replace("Z", "+00:00")).timestamp()
+    payload.update(attachmentId=attachment_id, fileName=file_name, expiresAt=int(float(expires_at)))
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=") + "." + sig
 
