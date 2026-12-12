@@ -18,3 +18,10 @@ docs_*.json
 result_*.json
 skip.json
 __pycache__/
+
+# build_migration
+export/
+migration.zip
+account_map.csv
+account_map.draft.csv
+build_report.txt

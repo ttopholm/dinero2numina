@@ -5,9 +5,10 @@ rigtige (tomme) bilag i Numina. Hele forløbet kører i Claude med **Dinero MCP*
 plus disse Python-scripts på din egen maskine (Python 3.10+, kun standardbibliotek bortset fra `pypdf` til
 trin 6).
 
-**Forudsætning:** din bogføring er allerede migreret til Numina. Det vil sige, at posteringerne findes i Numina
+**Forudsætning:** din bogføring er migreret til Numina. Det vil sige, at posteringerne findes i Numina
 med *tomme* bilag, og at posteringsteksterne typisk indeholder `Betaling af Køb N` eller `(Dinero N)` – det er
 Dinero-bilagsnummeret, og det er den stærkeste nøgle til at finde den rigtige postering igen.
+Er den ikke migreret endnu, kan repoet også gøre det: se [Flyt selve bogføringen](#flyt-selve-bogføringen-alle-år).
 
 > Brug på eget ansvar. Scriptsene bogfører ikke, retter ikke og sletter ikke noget – de uploader filer og
 > knytter dem til tomme bilag. Men tjek stikprøver bagefter.
@@ -56,6 +57,44 @@ Numina MCP tilsluttet. Klon repoet, læg din `.env` i mappen, åbn mappen i Clau
 match-subagenter og spørger dig, før den knytter tvivlsomme matches. Resten af denne README er det samme
 forløb, forklaret til mennesker.
 
+## Flyt selve bogføringen (alle år)
+
+Numina importerer et firmas historik én gang, fra én zip i Numinas eget format. De to scripts her laver den
+zip ud fra Dineros API, så du ikke skal downloade CSV'er år for år. Gør det, **før du opsiger Dinero**: når
+abonnementet udløber, lukker adgangen til regnskabet.
+
+```
+python3 dinero2numina.py export          # -> export/: regnskabsår, kontoplan, posteringer (måned for måned),
+                                         #    saldobalance pr. år, kontakter, fakturaer og kreditnotaer
+python3 build_migration.py 2026-01-01    # datoen hvorfra du allerede bogfører i Numina -> migration.zip
+```
+`export` er genoptagelig: stopper den (timeout, 429), kører du den bare igen, til den skriver `export færdig`.
+Bilagsfilerne er ikke med i export'en: hent dem også, før Dinero lukker (trin 1: `list` uden årstal og `download`).
+
+Første gang stopper `build_migration.py` og skriver `account_map.draft.csv`: én linje pr. Dinero-konto med
+posteringer eller saldo. Udfyld `target_account_number` med den Numina-konto, den skal lande på
+(`mcp__Numina__list_accounts`), og gem filen som `account_map.csv`. Konti med en rolle skal på Numina-kontoen
+med samme rolle: debitorer, kreditorer, overført resultat og momsafregning. Kør så scriptet igen.
+
+Upload og godkendelse (Claude + Numina MCP): `start_migration` → `create_migration_upload_link` → PUT zip'en →
+`validate_migration` → ret fejl og gentag → kig `get_migration_preview` igennem → **du** godkender i Numina.
+Importen er endelig, så tjek afstemningen mod saldobalancen, før du trykker.
+
+Bagefter ligger bilagene i Numina som tomme bilag under deres gamle Dinero-numre
+(`mcp__Numina__list_missing_attachment_files`), så filerne fra trin 1 kan kobles på år + bilagsnummer.
+
+`build_report.txt` afstemmer selv posteringerne mod Dineros saldobalance for hvert år (`Afvigelser: 0` er målet)
+og tæller betalinger, der ikke nævner et faktura- eller købsnummer. Dem viser Numina som ukoblede.
+
+Kendte begrænsninger:
+- Momskoder oversættes via tabellen `VAT` øverst i `build_migration.py`; en ukendt kode stopper builderen.
+- En betaling kobles kun til en faktura eller et køb, når teksten nævner nummeret ("Betaling af Køb 37").
+- Kun kontakter, som bilagene bruger, kommer med.
+- Har du allerede bogført en primo i Numina på det første Numina-år, bliver saldiene talt dobbelt, når
+  historikken kommer ind. Den primo skal tilbageføres.
+
+`python3 test_build_migration.py` kører en lille selvtest af builderen.
+
 ## Trin for trin
 
 ### 0. Opsætning (én gang)
@@ -64,7 +103,7 @@ forløb, forklaret til mennesker.
 2. Kopiér `.env.example` til `.env` og udfyld. Organisations-id finder du med `python3 dinero2numina.py orgs`.
    `.env` læses kun af scriptet på din maskine – giv den aldrig til Claude, og commit den aldrig
    (`.gitignore` sørger for det).
-3. Har din Claude-konto en domæne-allowlist, skal `api.dinero.dk`, `authz.dinero.dk` og `api.numina.app` godkendes.
+3. Har din Claude-konto en domæne-allowlist, skal `api.dinero.dk`, `authz.dinero.dk`, `api.numina.app` og `core.numina.app` (upload af migreringsfilen) godkendes.
 4. `pip install -r requirements.txt` (kun `pypdf`).
 
 ### 1. Hent alt fra Dinero (ingen Claude nødvendig)
@@ -166,7 +205,9 @@ Stikprøver med `mcp__Numina__get_document(attachment_id)` → `file_count: 1`, 
 
 | Fil | Gør |
 |---|---|
-| `dinero2numina.py` | `orgs`, `list`, `download`, `vouchers` (Dinero API) · `upload`, `attach` (Numina) |
+| `dinero2numina.py` | `orgs`, `list`, `download`, `vouchers`, `export` (Dinero API) · `upload`, `attach` (Numina) |
+| `build_migration.py` | `export/` + `account_map.csv` → `migration.zip` i Numinas migreringsformat |
+| `test_build_migration.py` | selvtest af `build_migration.py` |
 | `mklinks.py` | `tokens.txt` → `upload_links.json` / `attach_links.json` |
 | `build_tx.py` | `numina_booked_*.json` → `numina_tx.json` |
 | `make_docs.py` | dokumentgrupper (`docs_N.json`) til subagenterne |

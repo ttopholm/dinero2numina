@@ -7,11 +7,13 @@
   python3 dinero2numina.py vouchers             # henter købsbilag-info for linkede filer -> vouchers.json
   python3 dinero2numina.py upload               # sender filer til Numina via upload_links.json (løse dokumenter)
   python3 dinero2numina.py attach               # knytter filer til tomme bilag via attach_links.json
+  python3 dinero2numina.py export               # regnskabsår, kontoplan, posteringer, saldobalance, kontakter og
+                                                # fakturaer for ALLE år -> export/*.json (input til build_migration.py)
 
 Credentials læses fra .env i samme mappe (se .env.example) eller miljøvariabler.
 Alt er genoptageligt: state.json husker, hvad der er hentet/uploadet.
 """
-import base64, json, os, re, sys, time, urllib.request, urllib.parse, urllib.error
+import base64, datetime, json, os, re, sys, time, urllib.request, urllib.parse, urllib.error
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILES_DIR = os.path.join(HERE, "files")
@@ -164,6 +166,77 @@ def vouchers():
     print(f"{len(out)} bilag i vouchers.json")
 
 
+def as_list(res):
+    """Dinero svarer enten med en liste eller med {Collection, Pagination}."""
+    return res.get("Collection", []) if isinstance(res, dict) else res
+
+
+def dinero_pages(path, params):
+    out, page = [], 0
+    while True:
+        batch = as_list(dinero_get(path + "?" + urllib.parse.urlencode({**params, "page": page, "pageSize": 1000})))
+        out += batch
+        if len(batch) < 1000:
+            return out
+        page += 1
+
+
+def dinero_pages_fields(path, params, fields):
+    try:
+        return dinero_pages(path, {**params, "fields": fields})
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        print(f"{path}: fields afvist ({e.read()[:120]!r}) – henter standardfelter")
+        return dinero_pages(path, params)
+
+
+def months(start, end):
+    """[(første, sidste dag)] for hver måned mellem to ISO-datoer, begge medregnet."""
+    y, m = int(start[:4]), int(start[5:7])
+    out = []
+    while f"{y:04d}-{m:02d}" <= end[:7]:
+        ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+        last = (datetime.date(ny, nm, 1) - datetime.timedelta(days=1)).isoformat()
+        out.append((max(start[:10], f"{y:04d}-{m:02d}-01"), min(end[:10], last)))
+        y, m = ny, nm
+    return out
+
+
+def export():
+    """Alt hvad build_migration.py skal bruge -> export/. Genoptageligt: filer der findes, hentes ikke igen."""
+    load_env()
+    d = os.path.join(HERE, "export")
+    os.makedirs(d, exist_ok=True)
+
+    def fetch(name, fn):
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            return json.load(open(p))
+        data = fn()
+        json.dump(data, open(p, "w"), indent=1, ensure_ascii=False)
+        print(f"{name}: {len(data)}")
+        return data
+
+    o = org()
+    years = fetch("years.json", lambda: dinero_get(f"/v1/{o}/accountingyears"))
+    fetch("accounts.json", lambda: as_list(dinero_get(f"/v1/{o}/accounts/entry")) + as_list(dinero_get(f"/v1/{o}/accounts/deposit")))
+    fetch("contacts.json", lambda: dinero_pages_fields(f"/v1/{o}/contacts", {}, "ContactGuid,Name,IsPerson,Street,ZipCode,City,"
+          "CountryKey,Phone,Email,AttPerson,VatNumber,EanNumber,PaymentConditionType,PaymentConditionNumberOfDays,"
+          "PreferredInvoiceLanguageKey,PreferredInvoiceCurrencyKey"))
+    doc = "Number,Guid,ContactName,ContactGuid,Date,PaymentDate,Description,Currency,Status,TotalExclVat,TotalInclVat"
+    fetch("invoices.json", lambda: dinero_pages_fields(f"/v1/{o}/invoices", {}, doc))
+    fetch("creditnotes.json", lambda: dinero_pages_fields(f"/v1/{o}/sales/creditnotes", {}, doc))
+    for y in years:
+        name, start, end = (y.get(k) or y.get(k[0].lower() + k[1:]) for k in ("Name", "FromDate", "ToDate"))
+        fetch(f"saldo_{name}.json", lambda: dinero_get(f"/v1/{o}/{urllib.parse.quote(name)}/reports/saldo?"
+                                                     "showZeroAccounts=false&includeSummaryAccounts=false"))
+        # én måned ad gangen: lange perioder er langsomme hos Dinero
+        fetch(f"entries_{name}.json", lambda: [e for a, b in months(start, end) for e in
+                                              as_list(dinero_get(f"/v1/{o}/entries?fromDate={a}&toDate={b}&includePrimo=false"))])
+    print("export færdig")
+
+
 # ---------- Numina ----------
 def post_file(url, path, ct):
     data = open(path, "rb").read()
@@ -232,4 +305,5 @@ if __name__ == "__main__":
     if cmd == "list":
         list_files(sys.argv[2] if len(sys.argv) > 2 else None)
     else:
-        {"orgs": orgs, "download": download, "vouchers": vouchers, "upload": upload, "attach": attach}.get(cmd, lambda: sys.exit(__doc__))()
+        {"orgs": orgs, "download": download, "vouchers": vouchers, "upload": upload, "attach": attach,
+         "export": export}.get(cmd, lambda: sys.exit(__doc__))()
